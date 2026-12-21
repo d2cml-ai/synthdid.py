@@ -15,6 +15,7 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import numpy as np
+import pandas as pd
 import pytest
 import matplotlib
 matplotlib.use("Agg")
@@ -301,9 +302,10 @@ class TestQuotaInference:
         """Jackknife is deterministic; must match reference exactly."""
         m = self._m
         m.vcov(method="jackknife").summary()
-        assert abs(m.se - 6.04213) < JK_TOL
-        assert abs(m.summary2["t"].iloc[0]     - 1.709771)  < 1e-4
-        assert abs(m.summary2["P>|t|"].iloc[0] - 0.087308)  < 1e-4
+        # Stata sdid reports 6.00560 (t = 1.72, p = 0.085) on this subsample
+        assert abs(m.se - 6.00560) < JK_TOL
+        assert abs(m.summary2["t"].iloc[0]     - 1.720171)  < 1e-4
+        assert abs(m.summary2["P>|t|"].iloc[0] - 0.085401)  < 1e-4
 
     def test_bootstrap_se_positive(self, df_quota_subset):
         np.random.seed(0)
@@ -471,3 +473,54 @@ class TestEdgeCases:
         assert m.se > 0
         m.vcov(method="placebo", n_reps=200)
         assert m.se > 0
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Variance estimators on a simulated block design (no download needed)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@pytest.fixture(scope="module")
+def df_sim():
+    """30 controls, 4 treated units, 20 pre and 5 post periods, common trend."""
+    rng = np.random.default_rng(7)
+    N0, N1, T0, T1 = 30, 4, 20, 5
+    N, T = N0 + N1, T0 + T1
+    alpha = rng.normal(0, 3, N)
+    beta = np.linspace(0, 15, T) + rng.normal(0, 1, T)
+    load = rng.normal(1, 0.5, N)
+    load[N0:] += 0.6
+    f = np.cumsum(rng.normal(0, 1, T))
+    Y = alpha[:, None] + beta[None, :] + load[:, None] * f[None, :] + rng.normal(0, 1, (N, T))
+    D = np.zeros((N, T))
+    D[N0:, T0:] = 1
+    Y += 2.0 * D
+    rows = [(f"u{i:02d}", 2000 + t, Y[i, t], int(D[i, t])) for i in range(N) for t in range(T)]
+    return pd.DataFrame(rows, columns=["unit", "year", "y", "d"])
+
+
+class TestVarianceSimulated:
+
+    def test_jackknife_sdid_matches_r(self, df_sim):
+        # R synthdid: sqrt(vcov(synthdid_estimate(...), method = "jackknife"))
+        m = Synthdid(df_sim, "unit", "year", "d", "y").fit().vcov(method="jackknife")
+        assert m.se == pytest.approx(0.314147, abs=1e-5)
+
+    def test_jackknife_did_matches_r(self, df_sim):
+        # R synthdid: sqrt(vcov(did_estimate(...), method = "jackknife"))
+        m = Synthdid(df_sim, "unit", "year", "d", "y").fit(did=True).vcov(method="jackknife")
+        assert m.se == pytest.approx(0.353060, abs=1e-5)
+
+    def test_placebo_refits_the_fitted_estimator(self, df_sim):
+        """A DiD fit must get a DiD placebo standard error."""
+        np.random.seed(3)
+        m = Synthdid(df_sim, "unit", "year", "d", "y").fit(did=True).vcov(method="placebo", n_reps=20)
+        np.random.seed(3)
+        controls = np.unique(df_sim.unit[df_sim.groupby("unit").d.transform("max") == 0])
+        wide = df_sim.pivot(index="unit", columns="year", values="y")
+        change = wide.loc[:, 2020:].mean(axis=1) - wide.loc[:, :2019].mean(axis=1)
+        atts = []
+        for _ in range(20):
+            fake = np.random.choice(controls, size=4, replace=False)
+            rest = np.setdiff1d(controls, fake)
+            atts.append(change[fake].mean() - change[rest].mean())
+        assert m.se == pytest.approx(np.std(atts), abs=1e-4)

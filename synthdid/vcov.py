@@ -5,7 +5,10 @@ from .utils import sum_normalize, varianza
 
 
 
-def bootstrap_se(data_ref, n_reps = 50):
+def _sdid_att(data, unit="unit"):
+    return sdid(data, unit, "time", "treatment", "outcome")["att"]
+
+def bootstrap_se(data_ref, n_reps = 50, estimate=_sdid_att):
     uniqueID = np.unique(data_ref.unit)
     N = len(uniqueID)
     def theta_bt():
@@ -18,7 +21,7 @@ def bootstrap_se(data_ref, n_reps = 50):
         sampled_df = pd.concat([sample_concat(i) for i in range(N)], ignore_index=True)
         if len(np.unique(sampled_df.treatment)) != 2:
             return theta_bt()
-        att_aux = sdid(sampled_df, "unit1", "time", "treatment", "outcome")["att"]
+        att_aux = estimate(sampled_df, "unit1")
         return att_aux
     t = 0
     att_bt = np.array([])
@@ -29,7 +32,7 @@ def bootstrap_se(data_ref, n_reps = 50):
     se_bootstrap = np.sqrt(1 / n_reps * np.sum((att_bt - np.sum(att_bt / n_reps)) ** 2))
     return se_bootstrap
 
-def placebo_se(data_ref, n_reps=50):
+def placebo_se(data_ref, n_reps=50, estimate=_sdid_att):
     tr_years = data_ref.query("time == tyear and tyear != 0").time
     N_tr = len(tr_years)
     df_co = data_ref.query("treated == 0")
@@ -50,8 +53,7 @@ def placebo_se(data_ref, n_reps=50):
             treatment=np.where(((aux_data.tyear != 0) & (aux_data.time == aux_data.tyear)), 1, 0)
         ).reset_index(drop=True)
         aux_data["treated"] = aux_data.groupby("unit")["treatment"].transform("max")
-        att = sdid(aux_data, "unit", "time", "treatment", "outcome")
-        return att["att"]
+        return estimate(aux_data, "unit")
     
     t = 0
     att_pb = np.array([])
@@ -69,11 +71,13 @@ def jackknife_iteration(data, time_breaks, weights, unit_index: int) -> np.ndarr
     for tyear_index, treatment_year in enumerate(time_breaks):
         tyear_data = data[data.tyear.isin([0, treatment_year])]
         N_treated = pd.unique(data[data.tyear == treatment_year].unit).shape[0]
-        tyear_omegas =  - weights["omega"][tyear_index]
-        N_control = tyear_omegas.shape[0]
-        tyear_omegas = np.concatenate([tyear_omegas, np.array([1/N_treated for _ in range(N_treated)])])
+        omegas = np.asarray(weights["omega"][tyear_index], dtype=float)
+        N_control = omegas.shape[0]
         if unit_index < N_control:
-            tyear_omegas = np.delete(tyear_omegas, unit_index)
+            # Dropping a control leaves weights that no longer sum to one,
+            # so renormalise them as in Arkhangelsky et al. (2021), Algorithm 3
+            omegas = sum_normalize(np.delete(omegas, unit_index))
+        tyear_omegas = np.concatenate([-omegas, np.array([1/N_treated for _ in range(N_treated)])])
         tyear_lambdas = - weights["lambda"][tyear_index]
         T_post = pd.unique(tyear_data.time).shape[0] - tyear_lambdas.shape[0]
         tyear_treated_unit_periods = N_treated * T_post
@@ -116,12 +120,17 @@ def jackknife_se(data_ref: pd.DataFrame, time_breaks, att, weights):
     return se_jackknife
 
 class Variance:
+    def _refit_att(self, data, unit="unit"):
+        # Re-estimate with the same estimator (SDID, SC or DiD) and covariates as the original fit
+        model = type(self)(data, unit, "time", "treatment", "outcome", covariates=self.covariates)
+        return model.fit(**getattr(self, "_fit_kwargs", {})).att
+
     def vcov(self, method="placebo", n_reps=50):
         data_ref = self.data_ref
         if method=="placebo":
-            se = placebo_se(data_ref, n_reps=n_reps)
+            se = placebo_se(data_ref, n_reps=n_reps, estimate=self._refit_att)
         elif method=="bootstrap":
-            se = bootstrap_se(data_ref, n_reps=n_reps)
+            se = bootstrap_se(data_ref, n_reps=n_reps, estimate=self._refit_att)
         else:
             time_break, weights = self.ttime, self.weights
             se = jackknife_se(data_ref, time_break, self.att, weights)

@@ -128,6 +128,8 @@ class SDID:
 	def fit(self,# data: pd.DataFrame, unit, time, treatment, outcome, covariates=None, 
 			cov_method="optimized", noise_level=None, eta_omega=None, eta_lambda=1e-6, zeta_omega=None, zeta_lambda=None, omega_intercept=True, lambda_intercept=True, min_decrease=None, max_iter=10000, sparsify=sparsify_function, max_iter_pre_sparsify=100, lambda_estimate=None, omega_estimate=None,synth=False,did=False
 			):
+		# Keep the options so that vcov() can refit the same estimator on resampled data
+		self._fit_kwargs = {k: v for k, v in locals().items() if k != "self"}
 	# tdf, ttime = panel_matrices(data, unit, time, treatment, outcome, covariates)
 		tdf, ttime, covariates = self.data_ref, self.ttime, self.covariates
 		if (covariates is not None) and (cov_method == "projected"):
